@@ -1,6 +1,7 @@
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/flash/flash.h"
+#include "kernels/linear/blas.h"
 
 #include "core/check.h"
 #include "core/math.h"
@@ -15,6 +16,14 @@
 #include <type_traits>
 
 namespace h3::flash {
+
+#if H3_HAVE_FLASH_SM75
+// Vendored FlashAttention-2 sm75 forward path (flash_turing.cu), selected on compute capability 7.5 below.
+namespace turing {
+void attend(const Args& args, cudaStream_t stream);
+}
+#endif
+
 namespace {
 
 constexpr int k_tile = 64;
@@ -750,6 +759,26 @@ void dispatch_dtype(const Args& args, cudaStream_t stream) {
 
 }
 
+void run_prepare(const Args& a, cudaStream_t stream) {
+  const int total_heads = a.q_heads + a.kv_heads + (a.kv_out != nullptr ? a.kv_heads : 0);
+  const dim3 grid(a.rows, (total_heads + 7) / 8);
+  switch (a.head_dim) {
+    case 64:
+      if (a.dtype == Dtype::fp16) prepare_kernel<64, __half><<<grid, 256, 0, stream>>>(a);
+      else prepare_kernel<64, __nv_bfloat16><<<grid, 256, 0, stream>>>(a);
+      break;
+    case 72:
+      if (a.dtype == Dtype::fp16) prepare_kernel<72, __half><<<grid, 256, 0, stream>>>(a);
+      else prepare_kernel<72, __nv_bfloat16><<<grid, 256, 0, stream>>>(a);
+      break;
+    default:
+      if (a.dtype == Dtype::fp16) prepare_kernel<128, __half><<<grid, 256, 0, stream>>>(a);
+      else prepare_kernel<128, __nv_bfloat16><<<grid, 256, 0, stream>>>(a);
+      break;
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void attend(const Args& args, cudaStream_t stream) {
   if (args.rows <= 0) return;
   if (args.q == nullptr || args.k == nullptr || args.v == nullptr || args.out == nullptr)
@@ -761,6 +790,10 @@ void attend(const Args& args, cudaStream_t stream) {
     throw std::invalid_argument("flash::attend: invalid rope_pairs " + std::to_string(args.rope_pairs));
   if (args.norm == Norm::rms_weight && (args.q_norm == nullptr || args.k_norm == nullptr))
     throw std::invalid_argument("flash::attend: Norm::rms_weight requires q_norm and k_norm");
+
+#if H3_HAVE_FLASH_SM75
+  if (linear::device_sm() == 75) return turing::attend(args, stream);
+#endif
 
   if (args.dtype == Dtype::fp16) dispatch_dtype<__half>(args, stream);
   else dispatch_dtype<__nv_bfloat16>(args, stream);

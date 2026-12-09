@@ -18,6 +18,14 @@
       }
     },
     {
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "75"
+      },
+      "displayName": "RTX 2080 Ti (Turing sm_75)",
+      "inherits": "dev",
+      "name": "sm75"
+    },
+    {
       "name": "sm86",
       "inherits": "dev",
       "displayName": "RTX 3090 only (fast inner loop)",

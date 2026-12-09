@@ -3,6 +3,7 @@
 #include "core/math.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
+#include "gpu/profile.h"
 #include "test_gpu_utils.h"
 
 #include <cuda_bf16.h>
@@ -240,6 +241,7 @@ void run_bench(Rng& rng) {
 int main(int argc, char** argv) {
   return check::run("kernels_linear_w4a8", [&] {
     test_gpu::require_cuda();
+    if (gpu::read(0).cc < 80) throw check::Skip{"W4A8 requires sm_80+ (s8/s4 MMA + SWAR unpack)"};
     bool do_bench = false;
     for (int i = 1; i < argc; ++i)
       if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;

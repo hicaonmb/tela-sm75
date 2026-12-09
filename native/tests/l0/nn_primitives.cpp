@@ -4,6 +4,7 @@
 #include "core/cuda_raii.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
+#include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "nn/ctx.h"
 #include "nn/flash.h"
@@ -392,7 +393,7 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
       require(std::isfinite(__bfloat162float(v)), "CodedTensor::slice INT8 GEMM");
   }
 
-  {
+  if (gpu::read(0).cc >= 80) {  // INT4/W4A4/W4A8 need the sm_80+ s8/s4 MMA; pre-Ampere traps them.
     const Int4DeviceWeight ow1(make_int4_weight(rng, H, H, 32, 256));
     const Int4DeviceWeight owfc1(make_int4_weight(rng, 2 * F, H, 32, 256));
     const Int4DeviceWeight owfc2(make_int4_weight(rng, H, F, 32, 256));
@@ -425,6 +426,7 @@ void test_flash_and_cuda_graph(Rng& rng, cudaStream_t stream) {
                      .qk_norm(d_qn.ptr, d_kn.ptr, eps));
   for (const auto& v : d_out.download(stream)) require(std::isfinite(__bfloat162float(v)), "nn::attend finite");
 
+  if (gpu::read(0).cc < 80) return;  // The graph body below is INT4-weighted; sm_80+ only.
   const auto h_host = rand_bf16(rng, sz(R, H), 0.4);
   const DeviceBuf<__nv_bfloat16> d_wn(rand_bf16(rng, H, 0.9));
   const DeviceBuf<float> d_table(rand_f32(rng, 6 * H, 0.15));

@@ -452,9 +452,12 @@ int pick_resident_blocks(std::size_t effective_budget_bytes, std::size_t non_blo
                          std::size_t max_block_raw, std::size_t scratch_full, std::size_t scratch_stream) {
   std::size_t total_blocks = 0;
   for (std::size_t b : aligned_block_bytes) total_blocks += b;
-  const std::size_t estimated_arena = effective_budget_bytes <= (std::size_t(18) << 30)
-                                          ? (std::size_t(3277) << 20)
-                                          : (std::size_t(1536) << 20);
+  // Measured arena footprint (qkv buffers + attention workspace + output staging): the old
+  // >18 GB branch assumed 1536 MB and under-counted by ~660 MB, over-residenting blocks until
+  // peak VRAM hit 97% of the card. Also cap the residency budget at 19 GB: ComfyUI-class VRAM
+  // headroom on 22.5 GB cards matters more than the last resident block (streaming is prefetched).
+  const std::size_t estimated_arena = std::size_t(3277) << 20;
+  effective_budget_bytes = std::min(effective_budget_bytes, std::size_t(19) << 30);
   if (non_block_bytes + total_blocks + std::max(estimated_arena, scratch_full) <= effective_budget_bytes)
     return block_count;
   const std::size_t ring_2slot = 2 * round_up(max_block_raw, std::size_t(256));

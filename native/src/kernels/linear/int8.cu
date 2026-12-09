@@ -4,6 +4,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
+#include "kernels/linear/gate_gather.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
 
@@ -18,6 +19,13 @@
 #include <string>
 
 namespace h3::linear {
+
+// Turing (sm_75) kernels in int8_turing.cu; selected by cached compute capability at each entry point.
+namespace turing {
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+}
 
 namespace {
 
@@ -818,89 +826,6 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
   }
 }
 
-template <class ThreadMap>
-struct VisitorGateGather {
-  struct Arguments {
-    const float* table = nullptr;
-    int stride = 0;
-    const norm::Range* ranges = nullptr;
-    int count = 0, begin = 0;
-  };
-  using Params = Arguments;
-  struct SharedStorage {};
-
-  static constexpr int Stages = ThreadMap::Stages;
-  static constexpr int vec_bits = ThreadMap::kElementsPerAccess * cutlass::sizeof_bits<float>::value;
-  using VecType = cutlass::uint_bit_t<cute::min(128, vec_bits)>;
-  static constexpr int VecLength = sizeof(VecType) / sizeof(float);
-
-  template <class ProblemShape>
-  static constexpr Params to_underlying_arguments(ProblemShape const&, Arguments const& args, void*) {
-    return args;
-  }
-  template <class ProblemShape>
-  static size_t get_workspace_size(ProblemShape const&, Arguments const&) {
-    return 0;
-  }
-
-  CUTLASS_HOST_DEVICE VisitorGateGather() {}
-  CUTLASS_HOST_DEVICE VisitorGateGather(Params const& params, SharedStorage const&) : params_ptr(&params) {}
-
-  Params const* params_ptr = nullptr;
-
-  template <class RTensor, class CTensor, class ProblemShape>
-  struct Callbacks : cutlass::epilogue::threadblock::EmptyCallbacks {
-    CUTLASS_DEVICE Callbacks(RTensor&& r_gate, CTensor&& c_gate, ProblemShape problem_shape, Params const* params_ptr)
-        : r_gate(cute::forward<RTensor>(r_gate)), c_gate(cute::forward<CTensor>(c_gate)),
-          problem_shape(problem_shape), params_ptr(params_ptr) {}
-
-    RTensor r_gate;
-    CTensor c_gate;
-    ProblemShape problem_shape;
-    Params const* params_ptr;
-
-    CUTLASS_DEVICE void begin_step(int step_idx) {
-      using namespace cute;
-      clear(r_gate(_, _, _, step_idx % Stages));
-      auto coord_v = filter(c_gate(_, _, _, step_idx));
-      auto dst_v = filter(r_gate(_, _, _, step_idx % Stages));
-      CUTLASS_PRAGMA_UNROLL
-      for (int i = 0; i < size(dst_v); ++i) {
-        const auto c = coord_v(i);
-        const bool guard = elem_less(c, problem_shape);
-        int mod = 0;
-        if (guard) {
-          const int row = params_ptr->begin + int(get<0>(c));
-          for (int r = 0; r < params_ptr->count; ++r)
-            if (row >= params_ptr->ranges[r].begin && row < params_ptr->ranges[r].end) mod = params_ptr->ranges[r].mod;
-        }
-        const void* src = params_ptr->table + std::size_t(mod) * params_ptr->stride + int(get<1>(c));
-        cutlass::arch::global_load<VecType, sizeof(VecType)>(dst_v(i), src, guard);
-      }
-    }
-
-    template <class ElementAccumulator, int FragmentSize>
-    CUTLASS_DEVICE auto visit(int iter_idx, int, int, int frg_idx, cutlass::Array<ElementAccumulator, FragmentSize> const&) {
-      using namespace cute;
-      auto r_frg = recast<cutlass::Array<float, FragmentSize>>(coalesce(r_gate(_, _, _, iter_idx % Stages)));
-      return r_frg(frg_idx);
-    }
-  };
-
-  template <class ProblemShape>
-  CUTLASS_DEVICE auto get_callbacks(cutlass::gemm::GemmCoord threadblock_tile_offset, int thread_idx, ProblemShape problem_shape) {
-    using namespace cute;
-    auto m_dummy = make_tensor(make_gmem_ptr(static_cast<float const*>(nullptr)), problem_shape,
-                               make_stride(int64_t(get<1>(problem_shape)), _1{}, int64_t(0)));
-    auto t_g_dummy = recast<VecType>(group_modes<3, 6>(ThreadMap::partition(m_dummy, thread_idx, threadblock_tile_offset)));
-    auto r_gate = make_tensor<VecType>(make_layout(flatten(make_shape(take<0, 3>(t_g_dummy.shape()), Int<Stages>{}))));
-    auto c_id = make_identity_tensor(problem_shape);
-    auto c_gate = outer_partition(group_modes<3, 6>(ThreadMap::partition(c_id, thread_idx, threadblock_tile_offset)),
-                                  Shape<Int<VecLength>>{}, (_0{}));
-    return Callbacks<decltype(r_gate), decltype(c_gate), ProblemShape>(cute::move(r_gate), cute::move(c_gate), problem_shape, params_ptr);
-  }
-};
-
 struct GemmBase {
   using Output = cutlass::bfloat16_t;
   using Layout = cutlass::layout::RowMajor;
@@ -1140,13 +1065,75 @@ void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   run_gemm<typename G::Adapter>(args, stream, "int8 multiply");
 }
 
+extern "C" bool launch_cutlass_turing_int8_dequant(
+    const void* activation, const void* weight, const void* activation_scale, const void* weight_scale,
+    const void* bias, void* output, int64_t m, int64_t n, int64_t k, int output_dtype_code,
+    bool scalar_weight_scale, cudaStream_t stream);
+
+extern "C" bool launch_cutlass_turing_int8_gate(
+    const void* activation, const void* weight, const void* activation_scale, const void* weight_scale,
+    const void* bias, void* h, const void* table, int stride, const void* ranges, int count, int begin,
+    const void* row_mod_lut, int64_t m, int64_t n, int64_t k, bool scalar_weight_scale, cudaStream_t stream);
+
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
+  // sm_75: CUTLASS Sm75 int8 GEMM (comfy-kitchen port) beats the hand-rolled kernel ~1.5x;
+  // fall back to it if the shape is unsupported.
+  if (device_sm() == 75 &&
+      launch_cutlass_turing_int8_dequant(x.codes, w.codes, x.scale, w.scale, w.bias, y, x.rows, w.rows,
+                                         w.cols, 2, false, stream))
+    return;
+  if (device_sm() == 75) return turing::multiply(x, w, y, stream);
   // GPUs with < 32 MiB L2 use Swizzle<4> for tall M >= 8192 to avoid L2 thrash; bit-identical to Swizzle<8>.
   if (device_l2_bytes() < (32ull << 20) && x.rows >= 8192) launch_multiply<4>(x, w, y, stream);
   else launch_multiply<8>(x, w, y, stream);
 }
+
+inline std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
+
+// Grow-only cached device scratch, shared by the linear epilogue paths: split-SwiGLU temporaries and
+// the gate row->mod LUT. A direct cached cudaMalloc per device:
+// the shared Arena's try_resize was returning a stale sticky cudaErrorMemoryAllocation (a caught
+// allocation elsewhere left the last-error latched), so a fresh cudaMalloc here -- after clearing
+// the latched error -- is what actually lands the scratch on these VRAM-tight Turing runs.
+std::byte* linear_scratch(int dev, std::size_t bytes) {
+  static std::mutex mu;
+  static std::byte* buf[64] = {};
+  static std::size_t cap[64] = {};
+  std::lock_guard<std::mutex> lock(mu);
+  if (dev < 0 || dev >= 64) throw std::runtime_error("linear scratch: bad device");
+  if (cap[dev] < bytes) {
+    if (buf[dev] != nullptr) CUDA_CHECK(cudaFree(buf[dev]));  // perf-lint-ok: cold-path grow-only cached scratch, never per call
+    buf[dev] = nullptr;
+    cap[dev] = 0;
+    (void)cudaGetLastError();  // drop any latched sticky error before allocating
+    void* memory = nullptr;
+    const cudaError_t err = cudaMalloc(&memory, bytes);  // perf-lint-ok: cold-path grow-only cached scratch; allocation happens at most once per shape
+    if (err != cudaSuccess) {
+      (void)cudaGetLastError();
+      throw std::runtime_error("linear scratch: allocation failed (" + std::to_string(bytes) + " bytes)");
+    }
+    buf[dev] = static_cast<std::byte*>(memory);
+    cap[dev] = bytes;
+  }
+  return buf[dev];
+}
+
+// Row->mod LUT for the fused gate epilogue: replaces the visitor's O(count) per-element range
+// scan with an O(1) lookup (measured on sm_75: the gate drops 125T -> 92T at count=64 without
+// it). Last-match semantics identical to the inline scan it stands in for.
+__global__ void build_gate_lut_kernel(const norm::Range* __restrict__ ranges, int count, int begin, int rows,
+                                      int* __restrict__ lut) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows) return;
+  const int row = begin + i;
+  int mod = 0;
+  for (int r = 0; r < count; ++r)
+    if (row >= ranges[r].begin && row < ranges[r].end) mod = ranges[r].mod;
+  lut[i] = mod;
+}
+
 
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_gate: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
@@ -1154,6 +1141,29 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   for (const void* p : {static_cast<const void*>(gate.h), static_cast<const void*>(gate.table)})
     if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 multiply_gate: h and table must be 16-byte aligned");
   if (x.rows == 0) return;
+  // Null LUT makes the epilogue fall back to its inline range scan.
+  const int* row_mod_lut = nullptr;
+  try {
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    const std::size_t lut_bytes = align_up(std::size_t(x.rows) * sizeof(int), 256);
+    auto* lut = reinterpret_cast<int*>(linear_scratch(dev, lut_bytes));
+    build_gate_lut_kernel<<<(unsigned)((x.rows + 255) / 256), 256, 0, stream>>>(gate.ranges, gate.count, gate.begin,
+                                                                                x.rows, lut);
+    row_mod_lut = lut;
+  } catch (const std::exception&) {
+    row_mod_lut = nullptr;
+  }
+  if (device_sm() == 75) {
+    // sm_75: CUTLASS Sm75 int8 GEMM with the fused ranged-gate epilogue (bit-identical op order
+    // to the hand-rolled kernel and the sm80 GemmGate); fall back on unsupported shapes.
+    const int m = x.rows, n = w.rows, k = w.cols;
+    auto* h_at = reinterpret_cast<__nv_bfloat16*>(gate.h + std::size_t(gate.begin) * n);
+    if (launch_cutlass_turing_int8_gate(x.codes, w.codes, x.scale, w.scale, w.bias, h_at, gate.table, gate.stride,
+                                        gate.ranges, gate.count, gate.begin, row_mod_lut, m, n, k, false, stream))
+      return;
+    return turing::multiply_gate(x, w, gate, stream);
+  }
   using Epilogue = GemmGate::Epilogue;
   const int m = x.rows, n = w.rows, k = w.cols;
   auto* h_at = reinterpret_cast<GemmGate::Output*>(gate.h + std::size_t(gate.begin) * n);
@@ -1162,7 +1172,7 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
       {{{{{}, {const_cast<float*>(x.scale), 0.f, {cute::_1{}, cute::_0{}, m}}, {}}, {w.scale, 0.f, {cute::_0{}, cute::_1{}, n}}, {}},
         {const_cast<GemmGate::Output*>(reinterpret_cast<const GemmGate::Output*>(w.bias)), GemmGate::Output(0), {cute::_0{}, cute::_1{}, n}},
         {}},
-       {gate.table, gate.stride, gate.ranges, gate.count, gate.begin},
+       {gate.table, gate.stride, gate.ranges, gate.count, gate.begin, row_mod_lut},
        {h_at, GemmGate::Output(0), h_stride},
        {}},
       {h_at, h_stride}};
@@ -1171,12 +1181,76 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   run_gemm<GemmGate::Adapter>(args, stream, "int8 multiply_gate");
 }
 
+__global__ void swiglu_mul_kernel(const float* __restrict__ g,
+                                  const float* __restrict__ u,
+                                  __nv_bfloat16* __restrict__ y, std::size_t n) {
+  std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+  for (; i < n; i += stride) {
+    const float gf = g[i];
+    const float uf = u[i];
+    // Same silu contraction as turing::gemm_swiglu_kernel: fast divide + exp, single bf16 rounding.
+    y[i] = __float2bfloat16_rn(__fdividef(gf, 1.f + __expf(-gf)) * uf);
+  }
+}
+
+__global__ void bias_to_f32_kernel(const __nv_bfloat16* __restrict__ bias, float* __restrict__ out, std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = __bfloat162float(bias[i]);
+}
+
+
+
+
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (w.rows % 256 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight rows must be a multiple of 256");
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight cols must be a multiple of 16");
   if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: output must be 16-byte aligned");
   if (x.rows == 0) return;
+  if (device_sm() == 75) {
+    // sm_75: ck ships no sm75 swiglu epilogue, so run the two halves as plain CUTLASS Sm75 int8
+    // GEMMs (fused dequant+bias) and apply silu(gate)*up elementwise; M-chunked to bound scratch.
+    // The halves stay in fp32 so the elementwise pass rounds to bf16 exactly once, matching the
+    // hand-rolled fused kernel's contraction (and the FP64 oracle within bf16 rounding).
+    const int64_t m = x.rows, h = w.rows / 2, k = w.cols;
+    // 2048-row chunks: enough rows per launch for the efficient CUTLASS tiles (m>=2048 reaches
+    // ~160T vs ~136T at m=1024) while the fp32 scratch stays ~235 MB at h=14336. Measured knee:
+    // 4096-row chunks regress (142T vs 145T on the production fc1 shape).
+    constexpr std::int64_t m_chunk = 2048;
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    const std::size_t half_bytes = align_up(std::size_t(m_chunk) * h * sizeof(float), 256);
+    const std::size_t bias_bytes = w.bias ? align_up(std::size_t(2 * h) * sizeof(float), 256) : 0;
+    std::byte* ws = nullptr;
+    try {
+      ws = linear_scratch(dev, 2 * half_bytes + bias_bytes);
+    } catch (const std::exception&) {
+      return turing::multiply_swiglu(x, w, y, stream);  // scratch unavailable; the fused kernel is the fallback
+    }
+    float* tg = reinterpret_cast<float*>(ws);
+    float* tu = tg + (m_chunk * h);
+    float* bias_f32 = reinterpret_cast<float*>(ws + 2 * half_bytes);
+    const float* bg = nullptr;
+    const float* bu = nullptr;
+    if (w.bias) {
+      bias_to_f32_kernel<<<(unsigned)((2 * h + 255) / 256), 256, 0, stream>>>(w.bias, bias_f32, (std::size_t)2 * h);
+      bg = bias_f32;
+      bu = bias_f32 + h;
+    }
+    for (std::int64_t m0 = 0; m0 < m; m0 += m_chunk) {
+      const std::int64_t mc = std::min<std::int64_t>(m_chunk, m - m0);
+      const std::int8_t* xa = static_cast<const std::int8_t*>(x.codes) + m0 * k;
+      const float* xs = x.scale + m0;
+      const bool ok1 = launch_cutlass_turing_int8_dequant(xa, w.codes, xs, w.scale, bg, tg, mc, h, k, 0, false, stream);
+      const bool ok2 = launch_cutlass_turing_int8_dequant(xa, static_cast<const std::int8_t*>(w.codes) + h * k, xs,
+                                          w.scale + h, bu, tu, mc, h, k, 0, false, stream);
+      if (!ok1 || !ok2) return turing::multiply_swiglu(x, w, y, stream);  // rewrites y in full; the fused kernel is the fallback
+      swiglu_mul_kernel<<<(unsigned)((mc * h + 255) / 256), 256, 0, stream>>>(tg, tu, y + m0 * h, (std::size_t)mc * h);
+      CUDA_CHECK(cudaGetLastError());
+    }
+    return;
+  }
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
   h3::attn::ptx::configure_smem<dual_swiglu_kernel>(int(smem_bytes));

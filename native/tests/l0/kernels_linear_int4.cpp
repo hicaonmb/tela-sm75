@@ -2,6 +2,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/safetensors.h"
+#include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "test_gpu_utils.h"
@@ -256,6 +257,7 @@ void run_block_pipeline_bench(int M, const char* tag) {
 int main(int argc, char** argv) {
   return check::run("kernels_linear_int4", [&] {
     test_gpu::require_cuda();
+    if (gpu::read(0).cc < 80) throw check::Skip{"INT4/W4A4 requires sm_80+ (s8/s4 MMA + SWAR unpack)"};
     bool do_bench = false, break_lora = false, break_nibble = false, break_sq = false;
     const char* ckpt_env = std::getenv("H3_W4A4_CKPT");
     std::filesystem::path ckpt_path = ckpt_env ? std::filesystem::path(ckpt_env) : std::filesystem::path{};

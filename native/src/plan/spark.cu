@@ -12,6 +12,10 @@
 namespace h3::plan {
 namespace {
 
+
+
+
+
 bool is_sparse(const layout::Segment& s) { return s.kind == layout::Kind::video || (s.kind == layout::Kind::ref_img && s.t > 1); }
 
 int sparse_rows(const layout::Layout& layout) {

@@ -907,6 +907,29 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
 
 }
 
+// Pre-Ampere GPUs (Turing and older) cannot run the sm_80+ CUTLASS/IMMA paths: reject the options that would
+// dispatch them, degrade spark attention to dense (always correct; the default preset enables spark), and
+// degrade video encode to fp16 (the one path with a correct non-CUTLASS alternative).
+void require_arch_support(const gpu::Facts& facts, Options& options) {
+  if (facts.cc >= 80) return;
+  const std::string cc = std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10);
+  if (!options.dwd_adapter.empty())
+    throw std::runtime_error("pi-H3 DWD head requires sm_80+ (detected " + cc + "); use the standard video VAE decode");
+  if (options.is_vae_decode_tileshare)
+    throw std::runtime_error("tileshare VAE decode attention requires sm_80+ (detected " + cc +
+                             "); use full-window decode instead");
+  if (effective_attention(options).variant == plan::Variant::spark) {
+    options.attention.variant = plan::Variant::dense;  // spark is an sm_80+ perf path; dense is always correct
+    perf::state().note("spark_downgrade", "spark_attention_requires_sm80_using_dense");
+  }
+}
+
+void force_turing_encode_precision(const gpu::Facts& facts, Options& options) {
+  if (facts.cc >= 80 || !options.is_vae_encode_int8) return;
+  options.is_vae_encode_int8 = false;  // INT8 convrot encode is CUTLASS sm_80+; fp16 encode keeps Turing correct
+  perf::state().note("turing_encode", "vae_encode_int8_requires_sm80_using_fp16");
+}
+
 h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn, void* progress_ctx) {
   const auto start = Clock::now();
   auto e = std::make_unique<h3_engine>();
@@ -916,6 +939,8 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
   check_device_select(cudaSetDevice(e->options.device), e->options.device, "cudaSetDevice", __FILE__, __LINE__);
   e->gpu_name = short_gpu_name(e->options.device);
   e->model.profile = pick_profile(gpu::read(e->options.device), e->options);
+  require_arch_support(e->model.profile.facts, e->options);
+  force_turing_encode_precision(e->model.profile.facts, e->options);
   CUDA_CHECK(cudaStreamCreate(&e->stream));
   e->model.plan = plan::open(effective_attention(e->options));
   load_weights(*e);
@@ -936,10 +961,12 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
 }
 
 void set(h3_engine& e, const char* const* pairs, int count) {
-  const Options next = parse_options(pairs, count, e.options);
+  Options next = parse_options(pairs, count, e.options);
   if (next.device != e.options.device) require_free_vram(next.device);
   check_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
   const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
+  require_arch_support(profile.facts, next);
+  force_turing_encode_precision(profile.facts, next);
 
   const std::vector<lora::File> next_eff = effective_loras(next, has_dit_adapter_tensors(next.dwd_adapter));
   const std::vector<lora::File> cur_eff = effective_loras(e.options, has_dit_adapter_tensors(e.options.dwd_adapter));

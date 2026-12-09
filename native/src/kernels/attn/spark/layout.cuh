@@ -105,13 +105,24 @@ __device__ __forceinline__ void tile_qk(const std::int8_t* k_tile, const uint32_
   }
 }
 
+// cp.async is sm_80+; below it these run as synchronous copies (Spark itself is gated off before sm_80).
 __device__ __forceinline__ void copy_async16_cached(void* dst, const void* src) {
+#if __CUDA_ARCH__ >= 800
   asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
+#else
+  *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
 }
-__device__ __forceinline__ void commit_copies() { asm volatile("cp.async.commit_group;"); }
+__device__ __forceinline__ void commit_copies() {
+#if __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;");
+#endif
+}
 template <int N>
 __device__ __forceinline__ void wait_copies() {
+#if __CUDA_ARCH__ >= 800
   asm volatile("cp.async.wait_group %0;" ::"n"(N));
+#endif
 }
 
 }

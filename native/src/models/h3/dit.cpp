@@ -1,6 +1,12 @@
 #include "models/h3/dit_graph.h"
 #include "models/common/hessian.h"
+#include "kernels/linear/blas.h"
 #include "models/h3/dit.h"
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+#include <cstdio>
+#include <vector>
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
 
@@ -178,6 +184,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
   const int n = rows.active_rows, total_rows = at.layout->rows;
+  std::fprintf(stderr, "[trace] chunked_attn variant=%d chunk=%d step=%d\n", int(attention.variant),
+               b.qkv_chunk, at.step);  // TEMP
   const int stat_slot = at.block * 2 + b.qkv_cfg_branch;
   float* lagged_k_mean = b.qkv_stats + std::size_t(stat_slot) * attn::chunked::stats_floats_per_slot(heads);
   float* lagged_v_peak = lagged_k_mean + std::size_t(heads) * attn::head_dim;
@@ -281,6 +289,8 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
                   .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
   perf::Range nvtx_attn("attention");
   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
+  std::fprintf(stderr, "[trace] full_attn variant=%d keys=%d step=%d\n", int(attention.variant), int(plan.keys),
+               at.step);  // TEMP
   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
   attn::attend(args, plan, stream);
   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
@@ -481,7 +491,10 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   out.needs_full_y = !fuse_gate;
   out.swiglu_chunk = fused_quant ? std::min(rows, model.profile.facts.l2 >= (32ull << 20) ? 6144 : 8192)
                                  : std::min(mlp_rows, rows);
-  out.qkv_chunk = fused_quant ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
+  // sm_75 long sequences: when Sage M2 fits its workspace gate, skip QKV chunking so attention
+  // runs through run_full_attn's sage path instead of the chunked dense one -- sage is ~1.5x the
+  // dense mma_int8 kernel, and its full-sequence K/V quantization needs the unchunked QKV anyway.
+  out.qkv_chunk = (fused_quant && !attn::sage_fits(rows, heads)) ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
 
   if (out.qkv_chunk > 0) {
     out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, heads);

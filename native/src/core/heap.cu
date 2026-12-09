@@ -152,8 +152,8 @@ void Heap::ensure_host(std::size_t bytes, std::size_t pin_from_bytes) {
     auto next = Pinned::reserved(bytes);
     if (host_) {
       if (host_valid_ && used_ > 0) {
-        next->commit(0, used_);
-        std::memcpy(next->data(), host_->data(), used_);
+        next->commit(host_snap_begin_, used_ - host_snap_begin_);
+        std::memcpy(next->data() + host_snap_begin_, host_->data() + host_snap_begin_, used_ - host_snap_begin_);
       } else if (tail_start_ < used_) {
         next->commit(tail_start_, used_ - tail_start_);
         std::memcpy(next->data() + tail_start_, host_->data() + tail_start_, used_ - tail_start_);
@@ -280,11 +280,13 @@ void Heap::reset() {
   unpin_host();
   is_parked_ = false;
   host_valid_ = false;
+  host_snap_begin_ = 0;
   host_defer_pin_ = false;
 }
 
 const std::byte* Heap::host_at(std::size_t offset) const {
-  if (!host_ || offset > used_ || (!host_valid_ && offset < tail_start_))
+  // host_valid_ mirrors [host_snap_begin_, used_); without it only the pinned tail is on host.
+  if (!host_ || offset > used_ || offset < (host_valid_ ? host_snap_begin_ : tail_start_))
     throw std::logic_error("Heap: host_at requires a valid host snapshot");
   return host_->data() + offset;
 }
@@ -314,18 +316,23 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
   }
   const Driver& cu = driver();
   if (keep_chunks < cur) {
-    if (!host_valid_) {
-      if (cur < sizes_.size() && tail_start_ > mapped_)
+    // Mirror only the device region about to leave the card. The resident prefix [0, target_mapped)
+    // stays mapped and the pinned tail already lives on host, so a full-heap snapshot would burn
+    // PCIe bandwidth for data nobody reads (a DiT decode-time eviction mirrors ~1.5 GB, not ~17 GB).
+    // A later shrink to a smaller keep_bytes extends the mirror down to the new target; host_valid_
+    // therefore means "the host mirrors [host_snap_begin_, used_)".
+    const std::size_t mirror_end = std::min(std::min(mapped_, used_), host_valid_ ? host_snap_begin_ : mapped_);
+    if (target_mapped < mirror_end) {
+      if (!host_valid_ && cur < sizes_.size() && tail_start_ > mapped_)
         throw std::logic_error("Heap: cannot snapshot partially unmapped heap");
       if (host_ != nullptr && host_->is_pinned()) gpu::sync_setup(stream);
       ensure_host(used_, k_no_tail);
-      const std::size_t snap_bytes = std::min(mapped_, used_);
-      if (snap_bytes > 0) {
-        host_->commit(0, snap_bytes);
-        CUDA_CHECK(cudaMemcpyAsync(host_->data(), reinterpret_cast<void*>(base_), snap_bytes, cudaMemcpyDeviceToHost,
-                                   stream));
-      }
+      const std::size_t snap_bytes = mirror_end - target_mapped;
+      host_->commit(target_mapped, snap_bytes);
+      CUDA_CHECK(cudaMemcpyAsync(host_->data() + target_mapped, reinterpret_cast<void*>(base_ + target_mapped),
+                                 snap_bytes, cudaMemcpyDeviceToHost, stream));
       host_valid_ = true;
+      host_snap_begin_ = target_mapped;
     }
 
     gpu::sync_setup(stream);
@@ -341,7 +348,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
     else unpin_host();
   } else {
     const std::size_t old_mapped = mapped_;
-    if (!host_ || (!host_valid_ && old_mapped < tail_start_))
+    if (!host_ || (host_valid_ ? old_mapped < host_snap_begin_ : old_mapped < tail_start_))
       throw std::logic_error("Heap: cannot restore without a valid host snapshot");
     std::size_t at = old_mapped;
     try {

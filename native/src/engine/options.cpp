@@ -457,7 +457,14 @@ std::filesystem::path find_default_image_vae(const std::filesystem::path& models
 
 void apply_env_defaults(Options& options) {
   options.models = parse::resolve_models_dir(options.models);
-  if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget_bytes();
+  if (!options.has_explicit_vram_budget) {
+    // Default residency cap: ComfyUI-class VRAM water level on 22.5 GB cards. Without it the
+    // post-encode rebalance packs weights back until free VRAM is ~0.8 GB (97% occupancy, OOM
+    // risk); 19 GB keeps headroom while the stream ring prefetches the remainder. Override with
+    // TELA_VRAM_BUDGET or --vram-budget.
+    const std::size_t env_budget = parse::default_vram_budget_bytes();
+    options.vram_budget = env_budget > 0 ? env_budget : (std::size_t(19) << 30);
+  }
   if (!options.has_explicit_preload_codecs) options.is_preload_codecs = parse::default_preload_codecs();
 }
 

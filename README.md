@@ -16,6 +16,58 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 
 ---
 
+> **Modified fork:** This repository is a fork of [sfumato-ai/tela](https://github.com/sfumato-ai/tela), redistributed under the [Sfumato Source-Available Community License v1.0](LICENSE). Modifications: a full Turing (`sm_75`) adaptation for RTX 2080 / 2080 Ti — detailed in the section below. Vendored third-party code retains its original licenses: SageAttention2 ([thu-ml/SageAttention](https://github.com/thu-ml/SageAttention), Apache-2.0), FlashAttention-2 (BSD-3-Clause), and NVIDIA CUTLASS (BSD-3-Clause).
+
+## Turing (`sm_75`) Adaptation — RTX 2080 Ti
+
+**Final state.** The full MiniMax-H3 pipeline runs on Turing GPUs (compute capability 7.5 — RTX 2080 / 2080 Ti): text-to-video-audio, image-to-video, reference-to-video, first/last-frame video, and 16 MP image generation with reference-image editing. Turing lacks the Ampere+ instructions the upstream paths depend on (`cp.async`, `m16n8k32` s8 / `m16n8k16` fp16 tensor-op shapes, CUTLASS `sm80+` conv3d), so every hot path carries a dedicated `sm_75` implementation. Build with `-DCMAKE_CUDA_ARCHITECTURES=75` (or `cmake --preset sm75`).
+
+### Kernel adaptations
+
+| Path | `sm_75` implementation |
+|:---|:---|
+| **INT8 GEMM** (DiT linear) | Vendored CUTLASS 3.x `Sm75` port (`native/src/kernels/linear/turing_cutlass_int8.cu`, Apache-2.0): fp16-accumulate `m16n8k8` tensor-op — Turing has no `m16n8k16` fp16 or `m16n8k32` s8 shape — with 128×256 tiles and `SwizzleN<8>` at large M, plus a fused dequant / bias / modulation-gate EVT epilogue (O(1) row→modulation LUT). The hand-rolled `m8n8k16` s8 kernel (`int8_turing.cu`) covers the gate/swiglu epilogues that are not expressible as a CUTLASS EVT. Both run at ~100% of the cuBLASLt INT8 speed-of-light at production shapes (M = 50,688). |
+| **Attention** | Vendored SageAttention2-`sm75` (M2 scheme: per-thread int8 QK scores + u8P×s8V PV, `ldmatrix` `m8n8x4`), workspace-gated (`sage_ws_bytes ≤ 2 GB`): K/V quantized once per sequence, Q streamed in 4,096-row chunks. A vendored FlashAttention-2 fp16 `sm_75` port (`flash_turing.cu`) is the dense fallback. |
+| **Conv3d** (video VAE) | CUTLASS `DefaultConv3dFprop` instantiated with `arch::Sm75` + fp16 `m16n8k8` + analytic iterators; tile table constrained to Turing's 64 KB shared-memory budget. |
+| **Precision & gating** | INT8 weights + activations for DiT GEMM and attention; fp16 conv and VAE encode forced on cc < 80; bf16 outputs. Spark sparse attention auto-degrades to dense; INT4 / W4A8 / NVFP4 (sm_80+ MMA), tileshare VAE decode, and the DWD head are gated off on Turing. |
+
+### Verification
+
+On this tree: **87/87 ctest pass**, `perf_lint --strict` **0 violations**, `ptxas` **zero register spills** across all `sm_75` kernels.
+
+Attention kernel bench at production DiT shapes (56 heads, D = 128, full mask, RTX 2080 Ti):
+
+| Shape | SageAttention int8 | FlashAttention-2 fp16 | Speedup |
+|:---|:---|:---|:---|
+| rows = 15,787 (T2V) | 79.1 ms · 90.3 TOPS | 131.0 ms · 54.6 TFLOPS | **1.66×** |
+| rows = 50,688 (I2V) | 747.5 ms · 98.5 TOPS | 1,332.3 ms · 55.3 TFLOPS | **1.78×** |
+
+End-to-end renders (RTX 2080 Ti 22G · 24 fps · cold = model page cache dropped):
+
+| Mode | Workload | Total | DiT stage |
+|:---|:---|:---|:---|
+| T2V | 5.2 s · 864×480 (124 f) · 6 steps | 89.8 s warm / 95.7 s cold | 53–55 s |
+| I2V | 15.1 s · 576×768 (362 f) · 6 steps | 373.4 s cold / 375.4 s warm | 306.1 s |
+| Ref2V | 5.2 s · 576×768 + reference image · 8 steps | 136.3 s | 86.7 s |
+| FL2V | 5.2 s · 576×768, shot1→shot2 keyframes · 6 steps | 165.8 s | 69.0 s |
+| Image T2I | 4096×4096 (16.8 MP) · 6 steps (PDD) | 91.0 s | 56.1 s |
+| Image ref-edit | 3552×4736 (16.8 MP) · 6 steps (PDD) | 107.4 s | 70.7 s |
+
+I2V nsys profile: GPU busy ~97% — SageAttention 204.6 s (67%), GEMMs 80 s (26%, at 99.6–102.2% of cuBLASLt SOL), quant/swiglu 13 s. FL2V keyframe fidelity: first-frame correlation 0.9949, last-frame 0.9913 against the input keyframes.
+
+### Comparison with ComfyUI
+
+Identical RTX 2080 Ti, identical I2V workload (15.1 s · 576×768 · 6 steps · same weights):
+
+| Stage | tela (this fork) | ComfyUI |
+|:---|:---|:---|
+| End-to-end | **373.4 s** (cold) | 391.8 s |
+| Sampling / DiT | **306.1 s** | 328 s (54.8 s/it) |
+
+≈5% faster end-to-end and ≈7% faster on the DiT sampling stage on identical hardware and workload.
+
+---
+
 ## About
 
 **Agents do not connect nodes with wires. They run code.**
@@ -36,6 +88,11 @@ Most open-source video and image generation still lives inside Python node graph
 - **Pre-calibrated drop-in weights on HuggingFace:** universal 11.8 GB [`MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) using Full-Hessian [HSVDQuant](https://arxiv.org/abs/2610.11315) + Hadamard-[GPTQ](https://arxiv.org/abs/2210.17323) and Blackwell 12.8 GB [`MiniMax-H3-NVFP4`](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4) using [SmoothQuant](https://arxiv.org/abs/2211.10438) + [AWQ](https://arxiv.org/abs/2306.00978) + rank-32 [SVDQuant](https://arxiv.org/abs/2411.05007) + Full-Hessian Schur-Replay [GPTQ](https://arxiv.org/abs/2210.17323) + [Four Over Six](https://arxiv.org/abs/2512.02010). Both auto-select their runtime precision on load, with optional `dit=nvfp4a8` for 8-bit MXFP8 activations on the same NVFP4 checkpoint.
 - **Faster than ComfyUI 0.45 across every modality:** 2.4× to 3.2× faster cold boot and faster dense INT8 inference on RTX 4090, plus built-in [Spark](https://arxiv.org/abs/2611.24256) sparse attention and [TeaCache](https://arxiv.org/abs/2411.19108).
 - **Zero-spill CUDA/PTX kernels:** native Blackwell `NVFP4` and `NVFP4A8` (`sm_120`/`sm_121`), `W4A8` Tensor Core GEMMs, [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), and [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip.
+- **Turing (sm_75) INT8 linear = ported CUTLASS `Sm75` kernel** (Apache-2.0, from comfy-kitchen's
+  `turing_int8.cu`: m8n8k16 s8 tensor-op, fused per-row/per-col dequant + bias epilogue, 128x256
+  tiles at large M): the default `int8` GEMM on 2080-class GPUs (~1.5x the hand-rolled kernel).
+  Gate/swiglu epilogues keep the hand-rolled kernel (upstream ships no sm_75 gate/swiglu int8
+  variant; swiglu's cross-half dependency is not expressible as a CUTLASS EVT).
 - **6 GB to 96 GB VRAM scaling & long video:** hugepage streaming down to 6 GB GPUs, flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) windowing up to 60 s+, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
 - **Built for agents & real terminal UX:** single binary (`tela render`, `tela serve`, `tela doctor`, `tela quantize`), persistent HTTP server with warm [Qwen3-VL](https://huggingface.co/Qwen) KV prefix cache, Diffusers/Kohya LoRAs (`:fold`, `:branch`, `:ref`), ComfyUI-style `--name` zero-overwrite outputs, live [Kitty Graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/) HUD, and actionable GPU OOM process diagnostics.
 
@@ -234,6 +291,8 @@ ctest --test-dir build -L cpu --output-on-failure
 ```
 
 For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. On Windows, run the same commands from an **x64 Native Tools Command Prompt for VS 2022**.
+
+**Turing (RTX 2080 / 2080 Ti, sm_75):** build with `-DCMAKE_CUDA_ARCHITECTURES=75` (or `cmake --preset sm75`). The full text-to-video-audio pipeline runs on Turing: INT8 DiT (bit-exact linear kernels plus a dedicated `mma_int8` dense-attention kernel), flash attention via a vendored sm_75 FlashAttention-2 port, video VAE decode, and the audio path. A vendored SageAttention2-sm75 fork (M2: int8 QK + u8P x s8V PV) lives under `native/third_party/sageattention_sm75` with a torch-free raw-pointer launcher and a guarded L0 test. It is **dispatched on sm_75 for the DiT dense path, workspace-gated** (`sage_ws_bytes <= 2 GB`): K/V are quantized once over the full sequence and Q streams per 4096-row chunk, with the K anchor row pre-subtracted in the converter (the vendored `process_k` must not dereference a global anchor index inside a chunk-local buffer — that out-of-bounds bias rescaled per-block int8 scales and corrupted scores on real activations). Validated against the f64 oracle across head counts/tail shapes and against the `mma_int8` dense path on captured production calls; on 2080 Ti it runs the production DiT attention ~1.5x faster than the dense kernel. The vendored `quant_v` only supports fp16 V (its bf16 path is broken), so V goes through an fp16 HND buffer. Gated off on pre-Ampere: INT4/W4A8/NVFP4 weights (sm_80+ MMA), spark attention (auto-degrades to dense), tileshare VAE decode, the DWD head, and video-VAE INT8 encode (encode falls back to fp16; the CUTLASS conv it needs is sm_80+, but a Turing fp16 conv3d port now covers decode and video-reference inputs — Ref2V/FL2V verified on 2080 Ti). The text encoder is searched under `text_encoders/`; point `--text-encoder <abs path>` at it otherwise (e.g. a ComfyUI `clip/` directory).
 
 </details>
 

@@ -1,6 +1,7 @@
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/rows.cuh"
 #include "kernels/attn/phases.h"
+#include "kernels/linear/blas.h"
 
 #include "core/check.h"
 #include "core/math.h"
@@ -15,6 +16,13 @@
 #include <stdexcept>
 
 namespace h3::attn {
+
+// Turing (sm_75) mma_int8 kernels in dense_turing.cu; selected by cached compute capability in run_dense below.
+namespace turing {
+void run_dense(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
+               __nv_bfloat16* out, cudaStream_t stream);
+}
+
 namespace {
 
 constexpr int k_bytes = tile * head_dim;
@@ -532,6 +540,8 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                Shape shape, __nv_bfloat16* out, cudaStream_t stream) {
+  if (path == Path::mma_int8 && linear::device_sm() == 75)
+    return turing::run_dense(src, order, rows, heads, ops, out, stream);
   auto make_params = [&](float pv_tau) {
     const float pv_eps = pv_tau > -120.f ? std::exp2(pv_tau) : 0.f;
     return Params{src, order, ops, rows, div_up(rows, tile), heads, out, pv_tau, pv_eps, true};

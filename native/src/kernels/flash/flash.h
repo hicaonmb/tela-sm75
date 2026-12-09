@@ -90,5 +90,7 @@ struct Args {
 };
 
 void attend(const Args& args, cudaStream_t stream);
+// Prepare-only entry (qk-norm + rope + kv_out, in place on q/k): the Turing path runs it before its FA2 converts.
+void run_prepare(const Args& args, cudaStream_t stream);
 
 }

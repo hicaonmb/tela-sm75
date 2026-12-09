@@ -1,4 +1,5 @@
 #include "check.h"
+#include "gpu/profile.h"
 #include "core/check.h"
 #include "int8_oracle.h"
 #include "kernels/flash/flash.h"
@@ -189,6 +190,7 @@ void verify_blend_norm_quant(const Grid& g, cudaStream_t stream) {
 
 int main() {
   return check::run("vae_tileshare", [] {
+    if (gpu::read(0).cc < 80) throw check::Skip{"video VAE tileshare attention requires sm_80+"};
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) throw check::Skip{"no CUDA device"};
     cudaStream_t stream = nullptr;

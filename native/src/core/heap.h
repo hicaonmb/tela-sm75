@@ -63,6 +63,7 @@ class Heap {
   std::unique_ptr<Pinned> host_;
   bool is_parked_ = false;
   bool host_valid_ = false;
+  std::size_t host_snap_begin_ = 0;  // host_valid_ mirrors [host_snap_begin_, used_); below it the host is stale
   bool host_defer_pin_ = false;
 };
 

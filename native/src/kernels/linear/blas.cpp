@@ -12,6 +12,9 @@
 #include <unordered_map>
 
 namespace h3::linear {
+
+int device_sm(int dev);
+
 namespace {
 
 struct Descs {
@@ -77,20 +80,6 @@ struct CachedEntry {
 
 constexpr std::size_t k_max_cached_algos = 1024;
 constexpr int k_max_heuristics = 16;
-
-int device_sm(int dev) {
-  static std::atomic<int> cache[64]{};
-  if (dev >= 0 && dev < 64) {
-    const int hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  const int sm = major * 10 + minor;
-  if (dev >= 0 && dev < 64) cache[dev].store(sm, std::memory_order_relaxed);
-  return sm;
-}
 
 bool is_fp8(cudaDataType t) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
@@ -176,6 +165,21 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
   return true;
 }
 
+}
+
+int device_sm(int dev) {
+  static std::atomic<int> cache[64]{};
+  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 64) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int sm = major * 10 + minor;
+  if (dev >= 0 && dev < 64) cache[dev].store(sm, std::memory_order_relaxed);
+  return sm;
 }
 
 void check_blas(cublasStatus_t status, const char* what) {

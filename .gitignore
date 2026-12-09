@@ -7,3 +7,7 @@ build*/
 __pycache__/
 
 .env
+
+# Dormant sm75 Spark adapter + prebuilt binary (not wired into dispatch; excluded from the repo)
+native/third_party/star7_sm75/
+native/src/kernels/attn/spark_sm75/

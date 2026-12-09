@@ -61,7 +61,8 @@ endif()
 function(h3_library name)
   file(GLOB_RECURSE sources CONFIGURE_DEPENDS ${ARGN})
   # w4a4_c.cu is compiled exclusively into the standalone tela_w4a4 shared library with TELA_W4A4_BUILDING_SHARED.
-  list(FILTER sources EXCLUDE REGEX "(^|/)w4a4_c\\.cu$")
+  # flash_turing.cu is compiled exclusively into h3_flash_turing (it needs the vendored FA2 sm75 include order).
+  list(FILTER sources EXCLUDE REGEX "(^|/)(w4a4_c|flash_turing)\\.cu$")
   set(arch_sources ${sources})
   list(FILTER sources EXCLUDE REGEX "_120a\\.cu$")
   list(FILTER arch_sources INCLUDE REGEX "_120a\\.cu$")
@@ -87,6 +88,59 @@ endif()
 h3_library(h3_kernels src/kernels/*.cpp src/kernels/*.cu)
 target_link_libraries(h3_kernels PUBLIC h3_core CUDA::cublasLt)
 target_include_directories(h3_kernels SYSTEM PRIVATE third_party/cutlass/include)  # the INT8 GEMM (CUTLASS, headers only)
+
+# Vendored FlashAttention-2 sm_75 forward kernels (third_party/flash_attn_sm75, inference-only, dropout disabled)
+# and the Turing adapter that drives them. Both build for the pre-Ampere archs of the list alone and only when one
+# is present, mirroring the *_120a.cu gate; flash.cu dispatches to them behind H3_HAVE_FLASH_SM75.
+set(h3_has_7x 0)
+set(h3_7x_archs)
+foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+  if(_arch MATCHES "^7[0-9]$")
+    set(h3_has_7x 1)
+    list(APPEND h3_7x_archs ${_arch})
+  endif()
+endforeach()
+if(h3_has_7x EQUAL 1)
+  file(GLOB h3_fa_sm75_sources CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm75/src/*.cu)
+  add_library(h3_flash_sm75 OBJECT ${h3_fa_sm75_sources})
+  set_target_properties(h3_flash_sm75 PROPERTIES CUDA_ARCHITECTURES "${h3_7x_archs}")
+  target_include_directories(h3_flash_sm75 PRIVATE
+    ${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm75/src
+    ${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm75/compat
+    ${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm75/cutlass/include)
+  target_compile_definitions(h3_flash_sm75 PRIVATE FLASHATTENTION_DISABLE_DROPOUT)
+  # The flags the upstream sm75 port was validated with (its setup.py nvcc_flags).
+  set_source_files_properties(${h3_fa_sm75_sources} PROPERTIES COMPILE_OPTIONS
+    "--expt-relaxed-constexpr" "--expt-extended-lambda" "--use_fast_math"
+    "-U__CUDA_NO_HALF_OPERATORS__" "-U__CUDA_NO_HALF_CONVERSIONS__"
+    "-U__CUDA_NO_HALF2_OPERATORS__" "-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
+
+  add_library(h3_flash_turing OBJECT src/kernels/flash/flash_turing.cu)
+  set_target_properties(h3_flash_turing PROPERTIES CUDA_ARCHITECTURES "${h3_7x_archs}")
+  target_include_directories(h3_flash_turing PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm75
+    ${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm75/src
+    ${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm75/compat
+    ${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm75/cutlass/include)
+  target_compile_definitions(h3_flash_turing PRIVATE FLASHATTENTION_DISABLE_DROPOUT H3_HAVE_FLASH_SM75=1)
+
+  # SageAttention2 sm75 fork (M2: int8 QK + u8P x s8V PV), vendored from the user's Turing port with the
+  # torch wrappers stripped; only the per-thread reference path (full attention, head_dim 128) is used.
+  add_library(h3_sage_sm75 OBJECT third_party/sageattention_sm75/qattn/qk_int8_pv_int8_cuda.cu)
+  set_target_properties(h3_sage_sm75 PROPERTIES CUDA_ARCHITECTURES "${h3_7x_archs}")
+  target_include_directories(h3_sage_sm75 PRIVATE
+    ${PROJECT_SOURCE_DIR}/third_party/sageattention_sm75
+    ${PROJECT_SOURCE_DIR}/third_party/sageattention_sm75/qattn)
+  set_source_files_properties(third_party/sageattention_sm75/qattn/qk_int8_pv_int8_cuda.cu PROPERTIES COMPILE_OPTIONS
+    "--use_fast_math" "-U__CUDA_NO_HALF_OPERATORS__" "-U__CUDA_NO_HALF_CONVERSIONS__" "-DNDEBUG"
+    "-diag-suppress=174")
+
+  target_sources(h3_kernels PRIVATE $<TARGET_OBJECTS:h3_flash_sm75> $<TARGET_OBJECTS:h3_flash_turing>
+                     $<TARGET_OBJECTS:h3_sage_sm75>)
+  target_compile_definitions(h3_kernels PRIVATE H3_HAVE_FLASH_SM75=1 H3_HAVE_SAGE_SM75=1)
+endif()
 
 # Spark's kernels give comfy-kitchen's bits only when built the way it builds them, with --use_fast_math (the
 # division, exp2, log2 and reciprocal it lowers differ without it); the rest of the engine keeps the default flags.

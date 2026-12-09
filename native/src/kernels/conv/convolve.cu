@@ -34,6 +34,21 @@ int device_sms() {
   return sms;
 }
 
+int device_sm() {
+  static std::atomic<int> cached[16]{};
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 16) {
+    const int cc = cached[dev].load(std::memory_order_relaxed);
+    if (cc > 0) return cc;
+  }
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  if (dev >= 0 && dev < 16) cached[dev].store(major * 10 + minor, std::memory_order_relaxed);
+  return major * 10 + minor;
+}
+
 template <Format format, bool Fp16Acc = false>
 struct Operands;
 
@@ -84,6 +99,30 @@ struct Tile {
       cutlass::gemm::GemmShape<warp_m, warp_n, block_k>, typename Operands<format, Fp16Acc>::Instruction, Output,
       cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, stages, typename Operands<format, Fp16Acc>::Math,
       cutlass::conv::IteratorAlgorithm::kOptimized>::Kernel;
+
+  static constexpr int threads = Kernel::kThreadCount;
+  static constexpr int alignment = 128 / cutlass::sizeof_bits<Element>::value;
+  static_assert(Kernel::WarpCount::kK == 1, "the epilogue reads one K partition per accumulator");
+};
+
+// Turing (sm_75): CUTLASS conv3d fprop with the sm75 fp16 mma shape (m16n8k8) and the analytic
+// iterator -- Turing has no cp.async, so the stages pipeline synchronously. The engine forces
+// fp16 encode on pre-Ampere (force_turing_encode_precision); int8 conv stays sm80+ and is not
+// dispatched here. Tile configs mirror the sm80 table under the 64 KB shared-memory ceiling:
+// the (128, 256) tiles need (128, 128) on Turing.
+template <bool Fp16Acc, int block_m, int block_n, int block_k, int warp_m, int warp_n, int stages>
+struct TileTuring {
+  using Element = cutlass::half_t;
+  using Accumulator = std::conditional_t<Fp16Acc, cutlass::half_t, float>;
+  using Layout = cutlass::layout::TensorNDHWC;
+
+  using Output = cutlass::epilogue::thread::LinearCombination<cutlass::half_t, 8, Accumulator, float>;
+  using Kernel = typename cutlass::conv::kernel::DefaultConv3dFprop<
+      Element, Layout, Element, Layout, cutlass::half_t, Layout, Accumulator, cutlass::arch::OpClassTensorOp,
+      cutlass::arch::Sm75, cutlass::gemm::GemmShape<block_m, block_n, block_k>,
+      cutlass::gemm::GemmShape<warp_m, warp_n, block_k>, cutlass::gemm::GemmShape<16, 8, 8>, Output,
+      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, stages,
+      cutlass::arch::OpMultiplyAdd, cutlass::conv::IteratorAlgorithm::kAnalytic>::Kernel;
 
   static constexpr int threads = Kernel::kThreadCount;
   static constexpr int alignment = 128 / cutlass::sizeof_bits<Element>::value;
@@ -339,6 +378,28 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   auto run = [&]<int bm, int bn, int wm, int wn, int stages>() {
     launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages>>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
   };
+
+  if (format != Format::int8 && device_sm() == 75) {
+    // Turing: sm75 fp16 conv (m16n8k8 mma, analytic iterator). Mirrors the sm80 table with the
+    // 64 KB shared-memory ceiling: every (128, 256) tile becomes (128, 128).
+    auto run75 = [&]<int bm, int bn, int wm, int wn, int stages>() {
+      launch<format, TileTuring<Fp16Acc, bm, bn, bk, wm, wn, stages>>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    };
+    if (k < 64) return run75.template operator()<32, 64, 32, 32, 3>();
+    if (m <= 1024) return run75.template operator()<64, 64, 32, 32, 4>();
+    if (m <= 1280) {
+      if (stride_hw == 1 && k <= 512) return run75.template operator()<64, 64, 32, 32, 4>();
+      if (k >= 1024) return run75.template operator()<128, 128, 32, 64, 3>();
+      return run75.template operator()<64, 128, 32, 64, 3>();
+    }
+    if (m <= 10240) return run75.template operator()<128, 128, 32, 64, 3>();
+    if (k <= 128) {
+      if (c <= 16 || stride_hw > 1) return run75.template operator()<64, 128, 32, 64, 3>();
+      return run75.template operator()<128, 128, 64, 64, 3>();
+    }
+    if (w.t == 1 && stride_hw == 1 && m > 100000 && c == 128) return run75.template operator()<128, 128, 64, 64, 3>();
+    return run75.template operator()<128, 128, 32, 64, 3>();
+  }
 
   if (k < 64 || (m <= 256 && k >= 1024 && wide)) return run.template operator()<32, 64, 32, 32, 3>();
   if (m <= 1024) return run.template operator()<64, 64, 32, 32, 4>();

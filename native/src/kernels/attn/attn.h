@@ -72,6 +72,11 @@ struct Args {
 
 std::size_t workspace_bytes(Path path, int rows, int heads);
 
+// True when the sm_75 SageAttention2-sm75 M2 path can serve (rows, heads) within its peak
+// workspace budget. Dispatch and long-sequence DiT routing both gate on this, so the two
+// decisions can never drift apart.
+bool sage_fits(int rows, int heads);
+
 void attend(const Args& args, const Plan& plan, cudaStream_t stream);
 
 }
