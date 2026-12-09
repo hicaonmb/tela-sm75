@@ -57,7 +57,17 @@ I2V nsys profile: GPU busy ~97% — SageAttention 204.6 s (67%), GEMMs 80 s (26%
 
 ### Comparison with ComfyUI
 
-Identical RTX 2080 Ti, identical I2V workload (15.1 s · 576×768 · 6 steps · same weights):
+Both comparisons ran on the same RTX 2080 Ti (the same card as every tela number above), with identical weights (same pruned INT8 convrot checkpoint, turbo LoRA, Qwen3-VL text encoder, and VAEs) and byte-identical prompts.
+
+**T2V — 5.2 s · 864×480 (124 f) · 24 fps · 6 steps · with audio:**
+
+| | tela (this fork) | ComfyUI |
+|:---|:---|:---|
+| End-to-end | **95.7 s** cold / 89.8 s warm | 133.0 s |
+
+≈28% faster cold, ≈32% faster warm. (tela used its default euler sampler; the ComfyUI workflow ran res_multistep — both single-evaluation samplers with equal per-step cost.)
+
+**I2V — 15.1 s · 576×768 (362 f) · 6 steps:**
 
 | Stage | tela (this fork) | ComfyUI |
 |:---|:---|:---|
